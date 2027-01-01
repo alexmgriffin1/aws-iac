@@ -353,6 +353,8 @@ Resources:
           KMS_KEY_ID: !GetAtt ExportKmsKey.Arn
           SNAPSHOT_STATE_TABLE: !Ref SnapshotStateTable
           MAX_CONCURRENT_EXPORTS: !Ref MaxConcurrentExports
+          ALERT_TOPIC_ARN: !Ref PublicSnapshotAlertTopic
+          SNAPSHOT_COPY_RETENTION_DAYS: !Ref SnapshotCopyRetentionDays
       DeadLetterConfig:
         TargetArn: !Ref PublicSnapshotAlertTopic
       Tags:
@@ -364,15 +366,22 @@ Resources:
           import re
           import hashlib
           import boto3
+          from datetime import datetime, timezone, timedelta
           from botocore.exceptions import ClientError
 
           rds = boto3.client("rds")
+          sns = boto3.client("sns")
           dynamodb = boto3.resource("dynamodb")
           state_table = dynamodb.Table(os.environ["SNAPSHOT_STATE_TABLE"])
 
           ROLE_ARN = os.environ["EXPORT_ROLE_ARN"]
           KMS_KEY_ID = os.environ["KMS_KEY_ID"]
           EXPORT_BUCKET = os.environ["EXPORT_BUCKET"]
+          ALERT_TOPIC_ARN = os.environ.get("ALERT_TOPIC_ARN", "")
+          SNAPSHOT_COPY_RETENTION_DAYS = int(
+              os.environ.get("SNAPSHOT_COPY_RETENTION_DAYS", 1)
+          )
+          FAILURE_ALERT_REALERT_HOURS = 24
           MAX_CONCURRENT_EXPORTS = int(
               os.environ.get("MAX_CONCURRENT_EXPORTS", 5)
           )
@@ -460,6 +469,187 @@ Resources:
                   print(f"Failed to update state note for {arn}: {e}")
 
 
+          def _error_details(e):
+              """Return (code, message) for an exception."""
+              if isinstance(e, ClientError):
+                  err = (getattr(e, "response", None) or {}).get("Error") or {}
+                  code = err.get("Code") or "ClientError"
+                  msg = err.get("Message") or str(e)
+                  return code, msg
+              return type(e).__name__, str(e) or type(e).__name__
+
+
+          def _failure_signature(local_arn, code, message):
+              """Build a stable signature for a failure so retries can be deduped."""
+              raw = f"{local_arn}|{code}|{message}".encode()
+              return f"{code}:{hashlib.sha256(raw).hexdigest()[:12]}"
+
+
+          def _state_item(arn):
+              if not arn:
+                  return None
+              try:
+                  resp = state_table.get_item(Key={"snapshotArn": arn})
+                  return resp.get("Item")
+              except ClientError as e:
+                  print(f"Failed to read state for {arn}: {e}")
+                  return None
+
+
+          def _should_alert_failure(state_arn, signature):
+              """Alert on a new failure signature, or after the re-alert interval."""
+              item = _state_item(state_arn)
+              if not item:
+                  return True
+              if item.get("lastFailureSignature") != signature:
+                  return True
+              prev = item.get("lastFailureAlertAt")
+              if not prev:
+                  return True
+              try:
+                  prev_dt = datetime.fromisoformat(
+                      str(prev).replace("Z", "+00:00")
+                  )
+                  if prev_dt.tzinfo is None:
+                      prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+              except ValueError:
+                  return True
+              elapsed = datetime.now(timezone.utc) - prev_dt
+              return elapsed >= timedelta(hours=FAILURE_ALERT_REALERT_HOURS)
+
+
+          def _record_failure_alert(state_arn, signature):
+              """Record the last alerted failure signature and time on the item."""
+              if not state_arn:
+                  return
+              try:
+                  resp = state_table.get_item(Key={"snapshotArn": state_arn})
+                  item = resp.get("Item")
+                  if not item:
+                      return
+                  item["lastFailureSignature"] = signature
+                  item["lastFailureAlertAt"] = datetime.now(
+                      timezone.utc
+                  ).isoformat()
+                  state_table.put_item(Item=item)
+              except ClientError as e:
+                  print(
+                      f"Failed to record failure alert state for {state_arn}: {e}"
+                  )
+
+
+          def _clear_failure_state(state_arn):
+              """Clear failure dedupe fields after an export starts successfully."""
+              if not state_arn:
+                  return
+              try:
+                  resp = state_table.get_item(Key={"snapshotArn": state_arn})
+                  item = resp.get("Item")
+                  if not item:
+                      return
+                  changed = False
+                  for key in ("lastFailureSignature", "lastFailureAlertAt"):
+                      if key in item:
+                          del item[key]
+                          changed = True
+                  if changed:
+                      state_table.put_item(Item=item)
+              except ClientError as e:
+                  print(f"Failed to clear failure state for {state_arn}: {e}")
+
+
+          def _local_account_region(context):
+              fn_arn = getattr(context, "invoked_function_arn", "") or ""
+              parts = fn_arn.split(":")
+              account = parts[4] if len(parts) > 4 and parts[4] else "unknown"
+              region = (
+                  (parts[3] if len(parts) > 3 and parts[3] else "")
+                  or os.environ.get("AWS_REGION", "us-east-1")
+              )
+              return account, region
+
+
+          def _handle_failure(
+              local_arn, original_arn, task_id, code, message, context
+          ):
+              """Publish one contextual failure alert (deduped) and return status."""
+              state_arn = original_arn or local_arn
+              error_line = f"{code}: {message}" if code else str(message)
+              _update_state_note(
+                  state_arn,
+                  f"Export failed: {error_line}; will retry next scan",
+              )
+              signature = _failure_signature(local_arn, code, message)
+              if not _should_alert_failure(state_arn, signature):
+                  print(
+                      f"Suppressed duplicate export failure alert for "
+                      f"{local_arn} (signature {signature}, re-alert after "
+                      f"{FAILURE_ALERT_REALERT_HOURS}h)"
+                  )
+                  return {
+                      "sourceArn": local_arn,
+                      "status": "failed",
+                      "error": error_line,
+                      "alerted": False,
+                      "deduped": True,
+                  }
+              account, region = _local_account_region(context)
+              ref_arn = original_arn or local_arn or "unknown"
+              parts = ref_arn.split(":")
+              owner = parts[4] if len(parts) > 4 and parts[4] else "unknown"
+              source_region = (
+                  parts[3] if len(parts) > 3 and parts[3] else region
+              )
+              source_name = parts[-1] if parts and parts[-1] else "unknown"
+              body = (
+                  f"rdshun: RDS snapshot export FAILED for {source_name}\n\n"
+                  f"What this is: rdshun watches for RDS snapshots that other "
+                  f"AWS accounts have made public, copies them into our account "
+                  f"({account}, {region}), and exports the copy to S3 as Parquet "
+                  f"for analysis.\n\n"
+                  f"What happened: the export of the local copy below failed and "
+                  f"will be retried on the next 2-hour scan.\n"
+                  f"Source snapshot: {ref_arn} (account {owner}, region "
+                  f"{source_region}, public)\n"
+                  f"Local copy: {local_arn}\n"
+                  f"Export task: {task_id or '(not created)'}\n"
+                  f"Error: {error_line}\n\n"
+                  f"What happens next: retry on next scan. The local copy is "
+                  f"deleted automatically {SNAPSHOT_COPY_RETENTION_DAYS} days "
+                  f"after a successful export.\n"
+                  f"If this is unexpected: check the export Lambda logs and the "
+                  f"DynamoDB item for the source ARN in rdshun-snapshot-state.\n"
+                  f"Stack: https://console.aws.amazon.com/cloudformation/home?"
+                  f"region={region}#/stacks?filteringText="
+                  f"rdshun-public-snapshot-collector\n"
+                  f"State table: https://console.aws.amazon.com/dynamodbv2/home?"
+                  f"region={region}#table=rdshun-snapshot-state\n"
+                  f"Export logs: https://console.aws.amazon.com/cloudwatch/home?"
+                  f"region={region}#logsV2:log-groups/log-group/"
+                  f"$252Faws$252Flambda$252Frdshun-export-rds-snapshot\n\n"
+                  f"Duplicate alerts for this exact failure are suppressed for "
+                  f"{FAILURE_ALERT_REALERT_HOURS} hours."
+              )
+              subject = (
+                  f"rdshun: RDS snapshot export FAILED for {source_name}"[:100]
+              )
+              sns.publish(
+                  TopicArn=ALERT_TOPIC_ARN,
+                  Subject=subject,
+                  Message=body,
+              )
+              _record_failure_alert(state_arn, signature)
+              print(
+                  f"Published export failure alert for {local_arn}: {error_line}"
+              )
+              return {
+                  "sourceArn": local_arn,
+                  "status": "failed",
+                  "error": error_line,
+                  "alerted": True,
+              }
+
+
           def _active_export_count():
               """Count export tasks currently STARTING or IN_PROGRESS."""
               active = 0
@@ -492,71 +682,95 @@ Resources:
 
           def lambda_handler(event, context):
               event = event or {}
-              arn = _snapshot_arn(event)
               original_arn = event.get("originalSourceArn")
-              if _already_exporting(arn):
-                  print(f"Export already exists for {arn}; skipping")
-                  return {"sourceArn": arn, "status": "skipped", "reason": "export already exists"}
-              active_exports = _active_export_count()
-              if active_exports >= MAX_CONCURRENT_EXPORTS:
-                  note = (
-                      f"Export deferred: concurrent export limit "
-                      f"({MAX_CONCURRENT_EXPORTS}) reached; will retry next scan"
-                  )
-                  _update_state_note(original_arn, note)
-                  print(
-                      f"Deferred export for {arn}: {active_exports} active "
-                      f"exports (limit {MAX_CONCURRENT_EXPORTS})"
-                  )
-                  return {
-                      "sourceArn": arn,
-                      "status": "deferred",
-                      "activeExports": active_exports,
-                  }
-              prefix = _prefix_for(arn)
-              # Build a valid RDS ExportTaskIdentifier: <= 60 chars, starts with a
-              # letter, only ASCII letters/digits/hyphens, no consecutive or
-              # trailing hyphens.
-              base = re.sub(
-                  r"[^A-Za-z0-9-]", "-", "exp-" + arn.split(":")[-1]
-              )
-              base = re.sub(r"-+", "-", base).strip("-")
-              suffix = re.sub(
-                  r"[^A-Za-z0-9]", "", context.aws_request_id
-              )[:8]
-              task_id = base[:50].rstrip("-")
-              if suffix:
-                  task_id = f"{task_id}-{suffix}"
-              task_id = re.sub(r"-+", "-", task_id).strip("-")
+              arn = None
+              task_id = None
               try:
-                  resp = rds.start_export_task(
-                      ExportTaskIdentifier=task_id,
-                      SourceArn=arn,
-                      S3BucketName=EXPORT_BUCKET,
-                      S3Prefix=prefix,
-                      IamRoleArn=ROLE_ARN,
-                      KmsKeyId=KMS_KEY_ID,
-                  )
-              except ClientError as e:
-                  if _is_export_limit_error(e):
+                  arn = _snapshot_arn(event)
+                  if _already_exporting(arn):
+                      print(f"Export already exists for {arn}; skipping")
+                      return {"sourceArn": arn, "status": "skipped", "reason": "export already exists"}
+                  active_exports = _active_export_count()
+                  if active_exports >= MAX_CONCURRENT_EXPORTS:
                       note = (
                           f"Export deferred: concurrent export limit "
                           f"({MAX_CONCURRENT_EXPORTS}) reached; will retry next scan"
                       )
-                      _update_state_note(original_arn, note)
-                      print(f"Deferred export for {arn}: {e}")
-                      return {"sourceArn": arn, "status": "deferred"}
-                  _update_state_note(original_arn, f"Export failed: {e}")
-                  raise
-              note = (
-                  f"Export started: task {task_id} -> "
-                  f"s3://{EXPORT_BUCKET}/{prefix}"
-              )
-              _update_state_note(original_arn, note)
-              print(f"Started export {task_id} of {arn} -> s3://{EXPORT_BUCKET}/{prefix}")
-              return {"exportTaskIdentifier": task_id, "sourceArn": arn,
-                      "bucket": EXPORT_BUCKET, "prefix": prefix,
-                      "status": resp.get("Status")}
+                      _update_state_note(original_arn or arn, note)
+                      print(
+                          f"Deferred export for {arn}: {active_exports} active "
+                          f"exports (limit {MAX_CONCURRENT_EXPORTS})"
+                      )
+                      return {
+                          "sourceArn": arn,
+                          "status": "deferred",
+                          "activeExports": active_exports,
+                      }
+                  prefix = _prefix_for(arn)
+                  # Build a valid RDS ExportTaskIdentifier: <= 60 chars, starts with a
+                  # letter, only ASCII letters/digits/hyphens, no consecutive or
+                  # trailing hyphens.
+                  base = re.sub(
+                      r"[^A-Za-z0-9-]", "-", "exp-" + arn.split(":")[-1]
+                  )
+                  base = re.sub(r"-+", "-", base).strip("-")
+                  suffix = re.sub(
+                      r"[^A-Za-z0-9]", "", context.aws_request_id
+                  )[:8]
+                  task_id = base[:50].rstrip("-")
+                  if suffix:
+                      task_id = f"{task_id}-{suffix}"
+                  task_id = re.sub(r"-+", "-", task_id).strip("-")
+                  try:
+                      resp = rds.start_export_task(
+                          ExportTaskIdentifier=task_id,
+                          SourceArn=arn,
+                          S3BucketName=EXPORT_BUCKET,
+                          S3Prefix=prefix,
+                          IamRoleArn=ROLE_ARN,
+                          KmsKeyId=KMS_KEY_ID,
+                      )
+                  except ClientError as e:
+                      if _is_export_limit_error(e):
+                          note = (
+                              f"Export deferred: concurrent export limit "
+                              f"({MAX_CONCURRENT_EXPORTS}) reached; will retry next scan"
+                          )
+                          _update_state_note(original_arn or arn, note)
+                          print(f"Deferred export for {arn}: {e}")
+                          return {"sourceArn": arn, "status": "deferred"}
+                      raise
+                  note = (
+                      f"Export started: task {task_id} -> "
+                      f"s3://{EXPORT_BUCKET}/{prefix}"
+                  )
+                  _update_state_note(original_arn or arn, note)
+                  _clear_failure_state(original_arn or arn)
+                  print(f"Started export {task_id} of {arn} -> s3://{EXPORT_BUCKET}/{prefix}")
+                  return {"exportTaskIdentifier": task_id, "sourceArn": arn,
+                          "bucket": EXPORT_BUCKET, "prefix": prefix,
+                          "status": resp.get("Status")}
+              except Exception as e:
+                  code, message = _error_details(e)
+                  fallback_arn = (
+                      arn
+                      or event.get("sourceArn")
+                      or event.get("snapshotIdentifier")
+                      or os.environ.get("SNAPSHOT_IDENTIFIER")
+                      or "unknown"
+                  )
+                  print(
+                      f"Export failed for {fallback_arn}: {code}: {message}; "
+                      f"publishing failure alert instead of raising"
+                  )
+                  return _handle_failure(
+                      fallback_arn,
+                      original_arn,
+                      task_id,
+                      code,
+                      message,
+                      context,
+                  )
 
   # -------------------------------------------------------------
 
@@ -639,6 +853,7 @@ Resources:
           EXPORT_BUCKET_ARN: !GetAtt ExportBucket.Arn
           ALERT_TOPIC_ARN: !Ref PublicSnapshotAlertTopic
           SNAPSHOT_COPY_RETENTION_DAYS: !Ref SnapshotCopyRetentionDays
+          EXPORT_RETENTION_DAYS: !Ref ExportRetentionDays
           MAX_SNAPSHOT_AGE_DAYS: !Ref MaxSnapshotAgeDays
           MAX_CONCURRENT_COPIES: !Ref MaxConcurrentCopies
           MAX_CONCURRENT_EXPORTS: !Ref MaxConcurrentExports
@@ -672,6 +887,9 @@ Resources:
           ALERT_TOPIC_ARN = os.environ["ALERT_TOPIC_ARN"]
           SNAPSHOT_COPY_RETENTION_DAYS = int(
               os.environ.get("SNAPSHOT_COPY_RETENTION_DAYS", 1)
+          )
+          EXPORT_RETENTION_DAYS = int(
+              os.environ.get("EXPORT_RETENTION_DAYS", 7)
           )
           MAX_SNAPSHOT_AGE_DAYS = int(
               os.environ.get("MAX_SNAPSHOT_AGE_DAYS", 7)
@@ -863,6 +1081,13 @@ Resources:
                   item["copiedAt"] = now_iso
               elif "copiedAt" in existing:
                   item["copiedAt"] = existing["copiedAt"]
+              # Preserve export-failure dedupe fields written by the export Lambda.
+              for failure_key in (
+                  "lastFailureSignature",
+                  "lastFailureAlertAt",
+              ):
+                  if failure_key in existing:
+                      item[failure_key] = existing[failure_key]
               try:
                   state_table.put_item(Item=item)
               except ClientError as e:
@@ -933,7 +1158,20 @@ Resources:
 
           def _invoke_export(source_arn, original_source_arn=None):
               """Invoke the export Lambda. Returns (ok, note)."""
-              payload = {"sourceArn": source_arn}
+              source_desc = original_source_arn or source_arn
+              payload = {
+                  "sourceArn": source_arn,
+                  "context": (
+                      "rdshun export request for local copy "
+                      f"{source_arn}, copied from public snapshot {source_desc}. "
+                      "rdshun copies RDS snapshots that other AWS accounts made "
+                      "public into our account and exports the local copy to S3 "
+                      "as Parquet. If this raw event arrives by email, the "
+                      "export Lambda failed unexpectedly; check the export "
+                      "Lambda logs and the rdshun-snapshot-state item for the "
+                      "source ARN."
+                  ),
+              }
               if original_source_arn:
                   payload["originalSourceArn"] = original_source_arn
               try:
@@ -956,19 +1194,45 @@ Resources:
                   region = source_arn.split(":")[3]
                   engine_line = f"Engine: {engine}\n" if engine else ""
                   size_line = f"Size (GB): {size_gb}\n" if size_gb is not None else ""
+                  subject = (
+                      f"rdshun: public RDS {snapshot_type} snapshot copied "
+                      f"from {owner}"
+                  )
                   message = (
-                      f"SECURITY ALERT: Public RDS {snapshot_type} snapshot copied from another account.\n"
+                      f"rdshun copied a public RDS {snapshot_type} snapshot "
+                      f"from another AWS account.\n"
+                      f"\n"
+                      f"What this is: rdshun watches for RDS snapshots that "
+                      f"other AWS accounts have made public, copies them into "
+                      f"our account ({HOME_REGION}), and exports the copy to S3 "
+                      f"as Parquet for analysis. This snapshot was made public "
+                      f"by another AWS account, not a compromise of our "
+                      f"account.\n"
+                      f"\n"
                       f"Source account: {owner}\n"
                       f"Region: {region}\n"
                       f"Source ARN: {source_arn}\n"
                       f"Local copy ID: {local_id}\n"
                       f"{engine_line}"
                       f"{size_line}"
-                      f"Action: The snapshot has been copied into this account and an export to S3 has been initiated."
+                      f"\n"
+                      f"What happened: The snapshot has been copied into this "
+                      f"account and an export to S3 has been initiated.\n"
+                      f"What happens next: the local copy is deleted "
+                      f"automatically {SNAPSHOT_COPY_RETENTION_DAYS} day(s) "
+                      f"after a successful export, and the Parquet export "
+                      f"expires after {EXPORT_RETENTION_DAYS} days.\n"
+                      f"If this is unexpected: check the stack and the "
+                      f"rdshun-snapshot-state item for this source ARN.\n"
+                      f"Stack: https://console.aws.amazon.com/cloudformation/"
+                      f"home?region={HOME_REGION}#/stacks?filteringText="
+                      f"rdshun-public-snapshot-collector\n"
+                      f"State table: https://console.aws.amazon.com/dynamodbv2/"
+                      f"home?region={HOME_REGION}#table=rdshun-snapshot-state"
                   )
                   sns.publish(
                       TopicArn=ALERT_TOPIC_ARN,
-                      Subject=f"rdshun: public RDS {snapshot_type} snapshot copied from {owner}",
+                      Subject=subject[:100],
                       Message=message,
                   )
                   print(f"Alert published for {source_arn}")
