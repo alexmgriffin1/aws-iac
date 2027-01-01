@@ -27,6 +27,16 @@ Parameters:
     Description: Name of GitHub organization/user (case sensitive)
     Default: gabetocci
 
+  pGitHubOwnerId:
+    Type: String
+    Description: Numeric GitHub user/org ID used in the immutable OIDC subject claim
+    Default: '6478021'
+
+  pRepositoryId:
+    Type: String
+    Description: Numeric GitHub repository ID used in the immutable OIDC subject claim
+    Default: '1520083458'
+
   pRepositoryName:
     Type: String
     Description: Name of GitHub repository (case sensitive)
@@ -335,7 +345,9 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
               StringLike:
-                token.actions.githubusercontent.com:sub: !Sub repo:${pGitHubOrg}/${pRepositoryName}:ref:refs/heads/${pRepositoryBranchName}
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${pGitHubOrg}/${pRepositoryName}:ref:refs/heads/${pRepositoryBranchName}
+                  - !Sub repo:${pGitHubOrg}@${pGitHubOwnerId}/${pRepositoryName}@${pRepositoryId}:ref:refs/heads/${pRepositoryBranchName}
       Policies:
         - PolicyName: GithubActionsPermissions
           PolicyDocument:
