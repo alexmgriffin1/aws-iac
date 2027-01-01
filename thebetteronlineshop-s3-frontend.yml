@@ -144,14 +144,16 @@ Resources:
         - DomainSlug: !Join ['-', !Split ['.', !Ref pDomainNameApex]]
       AutoPublish: true
       FunctionConfig:
-        Comment: Resolve /go/<slug> short links from the CloudFront KeyValueStore
+        Comment: Redirect apex host to the www host and resolve /go/<slug> short links from the CloudFront KeyValueStore
         Runtime: cloudfront-js-2.0
         KeyValueStoreAssociations:
           - KeyValueStoreARN: !GetAtt GoKvStore.Arn
-      FunctionCode: |
+      FunctionCode: !Sub |
         import cf from 'cloudfront';
 
         const kvs = cf.kvs();
+        const APEX_HOST = '${pDomainNameApex}'.toLowerCase();
+        const WWW_HOST = '${pDomainNameWww}'.toLowerCase();
         const SLUG_PATTERN = /[^a-z0-9_-]/g;
         const MAX_SLUG_LENGTH = 512;
 
@@ -159,17 +161,67 @@ Resources:
           return String(raw || '').toLowerCase().replace(SLUG_PATTERN, '').slice(0, MAX_SLUG_LENGTH);
         }
 
+        function requestHost(request) {
+          const headers = request.headers || {};
+          const hostHeader = headers.host || {};
+          return String(hostHeader.value || '').trim().toLowerCase().replace(/:[0-9]+$/, '');
+        }
+
+        function buildQueryString(querystring) {
+          if (!querystring) {
+            return '';
+          }
+          const parts = [];
+          const keys = Object.keys(querystring);
+          for (const key of keys) {
+            const entry = querystring[key] || {};
+            const encodedKey = encodeURIComponent(key);
+            let values = [];
+            if (entry.multiValue) {
+              values = entry.multiValue.map(function (item) {
+                return (item && item.value !== undefined) ? String(item.value) : '';
+              });
+            } else if (entry.value !== undefined) {
+              values = [String(entry.value)];
+            } else {
+              values = [''];
+            }
+            for (const value of values) {
+              parts.push(encodedKey + '=' + encodeURIComponent(value));
+            }
+          }
+          return parts.join('&');
+        }
+
+        function redirectToWww(request) {
+          const queryString = buildQueryString(request.querystring);
+          const path = request.uri || '/';
+          const location = 'https://' + WWW_HOST + path + (queryString ? '?' + queryString : '');
+          return {
+            statusCode: 301,
+            statusDescription: 'Moved Permanently',
+            headers: {
+              location: { value: location },
+              'cache-control': { value: 'public, max-age=300' },
+            },
+          };
+        }
+
         function notFound() {
           return {
             statusCode: 404,
             statusDescription: 'Not Found',
             headers: { 'content-type': { value: 'text/html; charset=utf-8' }, 'cache-control': { value: 'no-store' } },
-            body: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link not found</title></head><body><h1>Link not found</h1><p>This product link is no longer available. <a href="/index.html">Browse the shop</a>.</p></body></html>',
+            body: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link not found</title></head><body><h1>Link not found</h1><p>This product link is no longer available. <a href="/">Browse the shop</a>.</p></body></html>',
           };
         }
 
         async function handler(event) {
           const request = event.request;
+          const host = requestHost(request);
+          if (host === APEX_HOST) {
+            return redirectToWww(request);
+          }
           const uri = request.uri || '';
           if (uri.indexOf('/go/') !== 0) {
             return request;
