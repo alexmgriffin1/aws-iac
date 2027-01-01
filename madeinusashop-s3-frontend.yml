@@ -121,12 +121,16 @@ Resources:
   GoKvStore:
     Type: AWS::CloudFront::KeyValueStore
     Properties:
-      Name: !Sub ${pDomainNameApex}-go-map
+      Name: !Sub
+        - '${DomainSlug}-go-map'
+        - DomainSlug: !Join ['-', !Split ['.', !Ref pDomainNameApex]]
 
   GoRedirectFunction:
     Type: AWS::CloudFront::Function
     Properties:
-      Name: !Sub ${pDomainNameApex}-go-redirect
+      Name: !Sub
+        - '${DomainSlug}-go-redirect'
+        - DomainSlug: !Join ['-', !Split ['.', !Ref pDomainNameApex]]
       AutoPublish: true
       FunctionConfig:
         Comment: Resolve /go/<slug> short links from the CloudFront KeyValueStore
@@ -183,7 +187,9 @@ Resources:
     Type: AWS::CloudFront::OriginAccessControl
     Properties:
       OriginAccessControlConfig:
-        Name: !Sub ${pDomainNameApex}-OAC
+        Name: !Sub
+          - '${DomainSlug}-OAC'
+          - DomainSlug: !Join ['-', !Split ['.', !Ref pDomainNameApex]]
         Description: Access control for CloudFront to access S3 bucket
         SigningProtocol: sigv4
         SigningBehavior: always
