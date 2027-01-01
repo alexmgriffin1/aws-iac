@@ -1,0 +1,377 @@
+---
+Description: S3 static storefront with CloudFront, Route53 DNS records, ACM
+  certificate, CloudFront Function + KeyValueStore for /go/ redirects, and
+  IAM Role for GitHub Action deployment
+
+###############################################################################
+Parameters:
+###############################################################################
+
+  pDomainNameApex:
+    Type: String
+    Description: Apex domain name served by the distribution (name of the site bucket)
+    Default: thebetteronlineshop.com
+
+  pDomainNameWww:
+    Type: String
+    Description: www domain name served by the distribution
+    Default: www.thebetteronlineshop.com
+
+  pHostedZoneId:
+    Type: String
+    Description: Route53 hosted zone ID for the apex domain (must be supplied)
+
+  pGitHubOrg:
+    Type: String
+    Description: Name of GitHub organization/user (case sensitive)
+    Default: gabetocci
+
+  pRepositoryName:
+    Type: String
+    Description: Name of GitHub repository (case sensitive)
+    Default: thebetteronlineshop.com
+
+  pRepositoryBranchName:
+    Type: String
+    Description: Name of GitHub repository Branch (case sensitive)
+    Default: aws-deploy
+
+  pEnableAccessLogs:
+    Type: String
+    Description: Deliver CloudFront access logs to a dedicated S3 log bucket (true or false)
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+  pLogRetentionDays:
+    Type: Number
+    Description: Number of days to keep CloudFront access log objects in the log bucket
+    Default: 90
+    MinValue: 1
+
+###############################################################################
+Conditions:
+###############################################################################
+
+  EnableAccessLogs: !Equals [!Ref pEnableAccessLogs, 'true']
+
+###############################################################################
+Resources:
+###############################################################################
+
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref pDomainNameApex
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  LogBucket:
+    Type: AWS::S3::Bucket
+    Condition: EnableAccessLogs
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub ${pDomainNameApex}-cf-logs
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerPreferred
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCloudFrontAccessLogs
+            Status: Enabled
+            ExpirationInDays: !Ref pLogRetentionDays
+
+  LogBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: EnableAccessLogs
+    Properties:
+      Bucket: !Ref LogBucket
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Sid: AllowCloudFrontLogDelivery
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${LogBucket.Arn}/cf/*
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  GoKvStore:
+    Type: AWS::CloudFront::KeyValueStore
+    Properties:
+      Name: !Sub ${pDomainNameApex}-go-map
+
+  GoRedirectFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${pDomainNameApex}-go-redirect
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Resolve /go/<slug> short links from the CloudFront KeyValueStore
+        Runtime: cloudfront-js-2.0
+        KeyValueStoreAssociations:
+          - KeyValueStoreARN: !GetAtt GoKvStore.Arn
+      FunctionCode: |
+        import cf from 'cloudfront';
+
+        const kvs = cf.kvs();
+        const SLUG_PATTERN = /[^a-z0-9_-]/g;
+        const MAX_SLUG_LENGTH = 512;
+
+        function cleanSlug(raw) {
+          return String(raw || '').toLowerCase().replace(SLUG_PATTERN, '').slice(0, MAX_SLUG_LENGTH);
+        }
+
+        function notFound() {
+          return {
+            statusCode: 404,
+            statusDescription: 'Not Found',
+            headers: { 'content-type': { value: 'text/html; charset=utf-8' }, 'cache-control': { value: 'no-store' } },
+            body: '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Link not found</title></head><body><h1>Link not found</h1><p>This product link is no longer available. <a href="/index.html">Browse the shop</a>.</p></body></html>',
+          };
+        }
+
+        async function handler(event) {
+          const request = event.request;
+          const uri = request.uri || '';
+          if (uri.indexOf('/go/') !== 0) {
+            return request;
+          }
+          const slug = cleanSlug(uri.slice('/go/'.length));
+          if (!slug) {
+            return notFound();
+          }
+          let destination = null;
+          try {
+            destination = await kvs.get(slug);
+          } catch (err) {
+            return notFound();
+          }
+          if (!destination) {
+            return notFound();
+          }
+          return {
+            statusCode: 302,
+            statusDescription: 'Found',
+            headers: { location: { value: destination }, 'cache-control': { value: 'no-store' } },
+          };
+        }
+
+  CloudFrontOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${pDomainNameApex}-OAC
+        Description: Access control for CloudFront to access S3 bucket
+        SigningProtocol: sigv4
+        SigningBehavior: always
+        OriginAccessControlOriginType: s3
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref pDomainNameApex
+      SubjectAlternativeNames:
+        - !Ref pDomainNameWww
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref pDomainNameApex
+          HostedZoneId: !Ref pHostedZoneId
+        - DomainName: !Ref pDomainNameWww
+          HostedZoneId: !Ref pHostedZoneId
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Sid: AllowCloudFrontAccess
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${WebsiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Ref pDomainNameApex
+      DistributionConfig:
+        Comment: !Ref pDomainNameApex
+        Enabled: true
+        DefaultRootObject: index.html
+        Aliases:
+          - !Ref pDomainNameApex
+          - !Ref pDomainNameWww
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt WebsiteBucket.RegionalDomainName
+            OriginAccessControlId: !Ref CloudFrontOriginAccessControl
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt GoRedirectFunction.FunctionARN
+        ViewerCertificate:
+          AcmCertificateArn: !Ref Certificate
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: /404.html
+            ErrorCachingMinTTL: 60
+        Logging: !If
+          - EnableAccessLogs
+          - Bucket: !GetAtt LogBucket.DomainName
+            Prefix: cf/
+            IncludeCookies: false
+          - !Ref AWS::NoValue
+
+  DNSRecordApex:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref pHostedZoneId
+      Name: !Ref pDomainNameApex
+      Type: A
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront's hosted zone ID (static value)
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+
+  DNSRecordApexIpv6:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref pHostedZoneId
+      Name: !Ref pDomainNameApex
+      Type: AAAA
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront's hosted zone ID (static value)
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+
+  DNSRecordWww:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref pHostedZoneId
+      Name: !Ref pDomainNameWww
+      Type: A
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront's hosted zone ID (static value)
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+
+  DNSRecordWwwIpv6:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref pHostedZoneId
+      Name: !Ref pDomainNameWww
+      Type: AAAA
+      AliasTarget:
+        HostedZoneId: Z2FDTNDATAQYW2  # CloudFront's hosted zone ID (static value)
+        DNSName: !GetAtt CloudFrontDistribution.DomainName
+
+  # For Github Action to deploy
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub github-deploy-${pRepositoryName}-${pRepositoryBranchName}
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub: !Sub repo:${pGitHubOrg}/${pRepositoryName}:ref:refs/heads/${pRepositoryBranchName}
+      Policies:
+        - PolicyName: GithubActionsPermissions
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                  - s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${pDomainNameApex}
+                  - !Sub arn:${AWS::Partition}:s3:::${pDomainNameApex}/*
+              - Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                Resource:
+                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+              - Effect: Allow
+                Action:
+                  - cloudfront-keyvaluestore:ListKeys
+                  - cloudfront-keyvaluestore:DescribeKeyValueStore
+                  - cloudfront-keyvaluestore:GetKey
+                  - cloudfront-keyvaluestore:PutKey
+                  - cloudfront-keyvaluestore:DeleteKey
+                Resource:
+                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}
+                  - !GetAtt GoKvStore.Arn
+
+###############################################################################
+Outputs:
+###############################################################################
+
+  BucketName:
+    Value: !Ref WebsiteBucket
+  DistributionId:
+    Value: !Ref CloudFrontDistribution
+  KvStoreArn:
+    Value: !GetAtt GoKvStore.Arn
+  KvStoreId:
+    Value: !GetAtt GoKvStore.Id
+  FunctionName:
+    Value: !Ref GoRedirectFunction
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
