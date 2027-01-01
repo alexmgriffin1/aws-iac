@@ -29,7 +29,7 @@ Parameters:
   pRepositoryName:
     Type: String
     Description: Name of GitHub repository (case sensitive)
-    Default: thebetteronlineshop
+    Default: thebetteronlineshop.com
 
   pRepositoryBranchName:
     Type: String
