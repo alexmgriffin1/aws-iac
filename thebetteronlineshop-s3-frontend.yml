@@ -20,6 +20,7 @@ Parameters:
   pHostedZoneId:
     Type: String
     Description: Route53 hosted zone ID for the apex domain (must be supplied)
+    Defaukt: Z2VP0KZAJCJUQ1
 
   pGitHubOrg:
     Type: String
