@@ -173,7 +173,8 @@ Resources:
           }
           const parts = [];
           const keys = Object.keys(querystring);
-          for (const key of keys) {
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
             const entry = querystring[key] || {};
             const encodedKey = encodeURIComponent(key);
             let values = [];
@@ -186,7 +187,8 @@ Resources:
             } else {
               values = [''];
             }
-            for (const value of values) {
+            for (let j = 0; j < values.length; j++) {
+              const value = values[j];
               parts.push(encodedKey + '=' + encodeURIComponent(value));
             }
           }
