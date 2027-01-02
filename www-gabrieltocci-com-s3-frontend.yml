@@ -305,6 +305,7 @@ Resources:
           CachedMethods: [GET, HEAD]
           CachePolicyId: !Ref HtmlCachePolicy
           ResponseHeadersPolicyId: !Ref HtmlResponseHeadersPolicy
+          Compress: true
           FunctionAssociations:
             - EventType: viewer-request
               FunctionARN: !GetAtt ApexToWwwRedirect.FunctionARN
@@ -316,6 +317,7 @@ Resources:
             CachedMethods: [GET, HEAD]
             CachePolicyId: !Ref StaticAssetsCachePolicy
             ResponseHeadersPolicyId: !Ref StaticAssetsResponseHeadersPolicy
+            Compress: true
             FunctionAssociations:
               - EventType: viewer-request
                 FunctionARN: !GetAtt ApexToWwwRedirect.FunctionARN
@@ -326,6 +328,7 @@ Resources:
             CachedMethods: [GET, HEAD]
             CachePolicyId: !Ref StaticAssetsCachePolicy
             ResponseHeadersPolicyId: !Ref StaticAssetsResponseHeadersPolicy
+            Compress: true
             FunctionAssociations:
               - EventType: viewer-request
                 FunctionARN: !GetAtt ApexToWwwRedirect.FunctionARN
