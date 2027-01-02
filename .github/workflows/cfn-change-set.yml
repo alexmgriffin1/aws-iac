@@ -3,17 +3,14 @@ name: Create CloudFormation change set
 # Creates a change set for an existing stack and stops there.
 # This workflow never calls ExecuteChangeSet, UpdateStack or any other stack
 # changing API. Gabe reviews the change set in the AWS console and executes it.
+#
+# The target account is the repository variable AWS_ACCOUNT_ID (Settings >
+# Secrets and variables > Actions > Variables). No account id is written in
+# this file: each repository targets its own account.
 
 on:
   workflow_dispatch:
     inputs:
-      account:
-        description: AWS account to target
-        type: choice
-        required: true
-        options:
-          - gabetocci
-          - infosysgrp
       stack_name:
         description: Existing CloudFormation stack name
         required: true
@@ -51,6 +48,7 @@ permissions:
 
 env:
   ROLE_NAME: cfn-changeset-agent
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
 
 jobs:
   create-change-set:
@@ -60,17 +58,14 @@ jobs:
 
       - name: Resolve target account
         id: target
-        env:
-          ACCOUNT: ${{ inputs.account }}
         run: |
           set -euo pipefail
-          case "$ACCOUNT" in
-            gabetocci) account_id=012679571339 ;;
-            infosysgrp) account_id=975049909027 ;;
-            *) echo "Unknown account: $ACCOUNT" >&2; exit 1 ;;
-          esac
-          echo "account_id=$account_id" >> "$GITHUB_OUTPUT"
-          echo "role_arn=arn:aws:iam::${account_id}:role/${ROLE_NAME}" >> "$GITHUB_OUTPUT"
+          if [ -z "${AWS_ACCOUNT_ID}" ] || ! [[ "${AWS_ACCOUNT_ID}" =~ ^[0-9]{12}$ ]]; then
+            echo "Repository variable AWS_ACCOUNT_ID is not set to a 12 digit AWS account id" >&2
+            exit 1
+          fi
+          echo "account_id=${AWS_ACCOUNT_ID}" >> "$GITHUB_OUTPUT"
+          echo "role_arn=arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ROLE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Assume the change set role
         uses: aws-actions/configure-aws-credentials@v4
@@ -79,10 +74,19 @@ jobs:
           aws-region: ${{ inputs.region }}
           role-session-name: gha-cfn-changeset-${{ github.run_id }}
 
+      - name: Verify the assumed account
+        run: |
+          set -euo pipefail
+          actual=$(aws sts get-caller-identity --query Account --output text)
+          if [ "$actual" != "${AWS_ACCOUNT_ID}" ]; then
+            echo "Assumed role is in account ${actual}, expected ${AWS_ACCOUNT_ID}" >&2
+            exit 1
+          fi
+          echo "Assumed role in account ${actual}"
+
       - name: Create change set
         id: create
         env:
-          AWS_REGION: ${{ inputs.region }}
           STACK_NAME: ${{ inputs.stack_name }}
           TEMPLATE_PATH: ${{ inputs.template_path }}
           CHANGE_SET_NAME: ${{ inputs.change_set_name }}
@@ -130,9 +134,9 @@ jobs:
 
       - name: Show change set for review
         env:
-          AWS_REGION: ${{ inputs.region }}
           STACK_NAME: ${{ inputs.stack_name }}
           CHANGE_SET_NAME: ${{ steps.create.outputs.change_set_name }}
+          REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
           {
@@ -146,7 +150,7 @@ jobs:
               --change-set-name "$CHANGE_SET_NAME" \
               --query 'Changes[].{Action:ResourceChange.Action,LogicalId:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
             echo ""
-            echo "Console: https://${AWS_REGION}.console.aws.amazon.com/cloudformation/home?region=${AWS_REGION}#/stacks/changesets/changes?stackName=${STACK_NAME}&changeSetName=${CHANGE_SET_NAME}"
+            echo "Console: https://${REGION}.console.aws.amazon.com/cloudformation/home?region=${REGION}#/stacks/changesets/changes?stackName=${STACK_NAME}&changeSetName=${CHANGE_SET_NAME}"
             echo ""
             echo "This workflow has stopped. Gabe reviews the change set and executes it in the AWS console."
           } | tee -a "$GITHUB_STEP_SUMMARY"
