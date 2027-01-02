@@ -53,6 +53,10 @@ env:
 jobs:
   create-change-set:
     runs-on: ubuntu-latest
+    outputs:
+      change_set_link: ${{ steps.review.outputs.change_set_link }}
+      change_set_id: ${{ steps.review.outputs.change_set_id }}
+      change_set_status: ${{ steps.review.outputs.change_set_status }}
     steps:
       - uses: actions/checkout@v4
 
@@ -133,14 +137,29 @@ jobs:
             --stack-name "$STACK_NAME" --change-set-name "$cs_name" || true
 
       - name: Show change set for review
+        id: review
         env:
           STACK_NAME: ${{ inputs.stack_name }}
           CHANGE_SET_NAME: ${{ steps.create.outputs.change_set_name }}
           REGION: ${{ inputs.region }}
         run: |
           set -euo pipefail
+          cs_id=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" --query 'ChangeSetId' --output text)
+          stack_id=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" --query 'StackId' --output text)
+          status=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+            --change-set-name "$CHANGE_SET_NAME" --query 'Status' --output text)
+          enc_cs=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$cs_id")
+          enc_stack=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$stack_id")
+          link="https://${REGION}.console.aws.amazon.com/cloudformation/home?region=${REGION}#/stacks/changesets/changes?changeSetId=${enc_cs}&stackId=${enc_stack}"
+          echo "change_set_id=${cs_id}" >> "$GITHUB_OUTPUT"
+          echo "change_set_status=${status}" >> "$GITHUB_OUTPUT"
+          echo "change_set_link=${link}" >> "$GITHUB_OUTPUT"
           {
             echo "### Change set ready for review (not executed)"
+            echo ""
+            echo "Change set link: ${link}"
             echo ""
             aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
               --change-set-name "$CHANGE_SET_NAME" \
@@ -150,7 +169,6 @@ jobs:
               --change-set-name "$CHANGE_SET_NAME" \
               --query 'Changes[].{Action:ResourceChange.Action,LogicalId:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
             echo ""
-            echo "Console: https://${REGION}.console.aws.amazon.com/cloudformation/home?region=${REGION}#/stacks/changesets/changes?stackName=${STACK_NAME}&changeSetName=${CHANGE_SET_NAME}"
-            echo ""
-            echo "This workflow has stopped. Gabe reviews the change set and executes it in the AWS console."
+            echo "This workflow has stopped. Gabe reviews the change set at the link above and executes it in the AWS console."
           } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Change set link: ${link}"
