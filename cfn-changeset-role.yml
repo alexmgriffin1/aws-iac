@@ -1,0 +1,207 @@
+---
+Description: IAM role that can create CloudFormation change sets for review and
+  nothing else. It cannot execute a change set or change any stack. Trusts GitHub
+  Actions OIDC for the aws-iac repository and its fork, plus an optional existing
+  AWS principal.
+
+###############################################################################
+Parameters:
+###############################################################################
+
+  pRoleName:
+    Type: String
+    Description: Name of the change set role
+    Default: cfn-changeset-agent
+
+  pGitHubOrg:
+    Type: String
+    Description: GitHub owner of the upstream repository (case sensitive)
+    Default: gabetocci
+
+  pGitHubOwnerId:
+    Type: String
+    Description: Numeric GitHub user id for pGitHubOrg in the immutable OIDC subject
+    Default: '6478021'
+
+  pRepositoryName:
+    Type: String
+    Description: Upstream repository name (case sensitive)
+    Default: aws-iac
+
+  pRepositoryId:
+    Type: String
+    Description: Numeric GitHub repository id for pRepositoryName in the immutable OIDC subject
+    Default: '1501386229'
+
+  pRepositoryBranchName:
+    Type: String
+    Description: Branch of the upstream repository allowed to assume the role
+    Default: main
+
+  pForkGitHubOrg:
+    Type: String
+    Description: GitHub owner of the fork the agent pushes branches to (case sensitive)
+    Default: alexmgriffin1
+
+  pForkGitHubOwnerId:
+    Type: String
+    Description: Numeric GitHub user id for pForkGitHubOrg in the immutable OIDC subject
+    Default: '268901333'
+
+  pForkRepositoryName:
+    Type: String
+    Description: Fork repository name (case sensitive)
+    Default: aws-iac
+
+  pForkRepositoryId:
+    Type: String
+    Description: Numeric GitHub repository id for pForkRepositoryName in the immutable OIDC subject
+    Default: '1520081101'
+
+  pTrustedPrincipalArn:
+    Type: String
+    Description: Optional existing IAM principal (user or role ARN) allowed to assume the role
+      with sts:AssumeRole. Leave empty for GitHub OIDC only.
+    Default: ''
+
+  pTemplateBucketName:
+    Type: String
+    Description: Optional S3 bucket for templates larger than 51200 bytes (key prefix
+      cfn-changesets/). Leave empty to disable S3 access.
+    Default: ''
+
+  pCreateOIDCProvider:
+    Type: String
+    Description: Create the GitHub OIDC provider in this account (true) or use the existing one (false)
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+
+  pGitHubThumbprint:
+    Type: String
+    Description: OIDC thumbprint for GitHub
+    Default: d89e3bd43d5d909b47a18977aa9d5ce36cee184c
+
+###############################################################################
+Conditions:
+###############################################################################
+
+  CreateOIDCProvider: !Equals [!Ref pCreateOIDCProvider, 'true']
+  HasTrustedPrincipal: !Not [!Equals [!Ref pTrustedPrincipalArn, '']]
+  HasTemplateBucket: !Not [!Equals [!Ref pTemplateBucketName, '']]
+
+###############################################################################
+Resources:
+###############################################################################
+
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateOIDCProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - !Ref pGitHubThumbprint
+
+  ChangeSetRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref pRoleName
+      Description: Create CloudFormation change sets for review; cannot execute them or change stacks
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: 2012-10-17
+        Statement:
+          - Sid: GitHubActionsOIDC
+            Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${pGitHubOrg}/${pRepositoryName}:ref:refs/heads/${pRepositoryBranchName}
+                  - !Sub repo:${pGitHubOrg}@${pGitHubOwnerId}/${pRepositoryName}@${pRepositoryId}:ref:refs/heads/${pRepositoryBranchName}
+                  - !Sub repo:${pForkGitHubOrg}/${pForkRepositoryName}:ref:refs/heads/*
+                  - !Sub repo:${pForkGitHubOrg}@${pForkGitHubOwnerId}/${pForkRepositoryName}@${pForkRepositoryId}:ref:refs/heads/*
+          - !If
+            - HasTrustedPrincipal
+            - Sid: TrustedPrincipal
+              Effect: Allow
+              Action: sts:AssumeRole
+              Principal:
+                AWS: !Ref pTrustedPrincipalArn
+            - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: CloudFormationChangeSetOnly
+          PolicyDocument:
+            Version: 2012-10-17
+            Statement:
+              - Sid: ReadStackAndChangeSetState
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackResource
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:ListChangeSets
+                  - cloudformation:ListStacks
+                  - cloudformation:ListStackResources
+                  - cloudformation:ListExports
+                  - cloudformation:ListImports
+                  - cloudformation:ValidateTemplate
+                Resource: '*'
+              - Sid: CreateChangeSetOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                Resource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/*/*
+              - Sid: DeleteChangeSetOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:DeleteChangeSet
+                Resource: '*'
+              - !If
+                - HasTemplateBucket
+                - Sid: TemplateBucketUpload
+                  Effect: Allow
+                  Action:
+                    - s3:PutObject
+                    - s3:GetObject
+                  Resource:
+                    - !Sub arn:${AWS::Partition}:s3:::${pTemplateBucketName}/cfn-changesets/*
+                - !Ref AWS::NoValue
+              - Sid: DenyExecuteAndStackMutation
+                Effect: Deny
+                Action:
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:UpdateStack
+                  - cloudformation:UpdateStackInstances
+                  - cloudformation:UpdateStackSet
+                  - cloudformation:CreateStack
+                  - cloudformation:CreateStackInstances
+                  - cloudformation:CreateStackSet
+                  - cloudformation:DeleteStack
+                  - cloudformation:DeleteStackInstances
+                  - cloudformation:DeleteStackSet
+                  - cloudformation:StopStackSetOperation
+                  - cloudformation:ContinueUpdateRollback
+                  - cloudformation:CancelUpdateStack
+                  - cloudformation:ImportStacksToStackSet
+                Resource: '*'
+
+###############################################################################
+Outputs:
+###############################################################################
+
+  ChangeSetRoleArn:
+    Description: ARN of the change set role
+    Value: !GetAtt ChangeSetRole.Arn
