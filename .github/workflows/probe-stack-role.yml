@@ -6,6 +6,9 @@ on:
       stack_name:
         required: true
         type: string
+      role_name:
+        required: false
+        type: string
       region:
         required: false
         type: string
@@ -27,4 +30,8 @@ jobs:
           role-session-name: probe-stack-role-${{ github.run_id }}
       - name: Describe stack
         run: |
-          aws cloudformation describe-stacks --stack-name "${{ inputs.stack_name }}" --query 'Stacks[].{Name:StackName,Status:StackStatus,RoleARN:RoleARN,Parameters:Parameters}' --output json
+          aws cloudformation describe-stacks --stack-name "${{ inputs.stack_name }}" --query 'Stacks[].{Name:StackName,Status:StackStatus,RoleARN:RoleARN}' --output json
+          echo "--- stacks ---"
+          aws cloudformation list-stacks --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE ROLLBACK_COMPLETE UPDATE_ROLLBACK_COMPLETE --query 'StackSummaries[].{Name:StackName,Status:StackStatus}' --output table
+          echo "--- role ---"
+          aws iam get-role --role-name "${{ inputs.role_name }}" --query 'Role.{Name:RoleName,Arn:Arn}' --output json || echo "get-role failed"
