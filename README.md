@@ -1,6 +1,6 @@
 # gabetocci/aws-iac
 
-CloudFormation templates for the gabetocci AWS account (012679571339), one template per stack. The infosysgrp account (975049909027) uses the same workflow from a separate repository, `InformationSystemsGroup/aws-cfn`.
+CloudFormation templates for the gabetocci AWS account (012679571339), one template per stack. The Information Systems Group accounts are in a separate repository, `InformationSystemsGroup/aws-iac` (dev 975049909027, prod 211125696447), which uses the same change set workflow with an `environment` input.
 
 ## Adding or changing a stack
 
