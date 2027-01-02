@@ -87,7 +87,7 @@ Resources:
     Type: AWS::CloudFront::CachePolicy
     Properties:
       CachePolicyConfig:
-        Name: !Sub ${pDomainNameWww}-html
+        Name: !Sub ${AWS::StackName}-html-cache
         Comment: HTML pages for www.gabrieltocci.com - short TTL, compression on
         MinTTL: 0
         DefaultTTL: 300
@@ -108,7 +108,7 @@ Resources:
     Type: AWS::CloudFront::CachePolicy
     Properties:
       CachePolicyConfig:
-        Name: !Sub ${pDomainNameWww}-static-assets
+        Name: !Sub ${AWS::StackName}-static-assets-cache
         Comment: Static CSS and images for www.gabrieltocci.com - long TTL, compression on
         MinTTL: 0
         DefaultTTL: 86400
@@ -131,7 +131,7 @@ Resources:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Properties:
       ResponseHeadersPolicyConfig:
-        Name: !Sub ${pDomainNameWww}-security-headers-html
+        Name: !Sub ${AWS::StackName}-security-headers-html
         Comment: Security headers and HTML Cache-Control for www.gabrieltocci.com
         SecurityHeadersConfig:
           ContentTypeOptions:
@@ -165,7 +165,7 @@ Resources:
     Type: AWS::CloudFront::ResponseHeadersPolicy
     Properties:
       ResponseHeadersPolicyConfig:
-        Name: !Sub ${pDomainNameWww}-security-headers-static
+        Name: !Sub ${AWS::StackName}-security-headers-static
         Comment: Security headers and immutable Cache-Control for static assets on www.gabrieltocci.com
         SecurityHeadersConfig:
           ContentTypeOptions:
