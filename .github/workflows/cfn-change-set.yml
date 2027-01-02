@@ -1,0 +1,156 @@
+name: Create CloudFormation change set
+
+# Creates a change set for an existing stack and stops there.
+# This workflow never calls ExecuteChangeSet, UpdateStack or any other stack
+# changing API. Gabe reviews the change set in the AWS console and executes it.
+#
+# The target account is the repository variable AWS_ACCOUNT_ID (Settings >
+# Secrets and variables > Actions > Variables). No account id is written in
+# this file: each repository targets its own account.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stack_name:
+        description: Existing CloudFormation stack name
+        required: true
+        type: string
+      template_path:
+        description: Template file in this repository
+        required: true
+        type: string
+      change_set_name:
+        description: Change set name (defaults to cfn-changeset-<run id>)
+        required: false
+        type: string
+      parameters:
+        description: Parameter overrides, one Key=Value per line
+        required: false
+        type: string
+      capabilities:
+        description: Comma separated capabilities
+        required: false
+        type: string
+        default: CAPABILITY_NAMED_IAM
+      template_bucket:
+        description: S3 bucket for templates over 51200 bytes (optional, key prefix cfn-changesets/)
+        required: false
+        type: string
+      region:
+        description: AWS region
+        required: false
+        type: string
+        default: us-east-1
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ROLE_NAME: cfn-changeset-agent
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+
+jobs:
+  create-change-set:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve target account
+        id: target
+        run: |
+          set -euo pipefail
+          if [ -z "${AWS_ACCOUNT_ID}" ] || ! [[ "${AWS_ACCOUNT_ID}" =~ ^[0-9]{12}$ ]]; then
+            echo "Repository variable AWS_ACCOUNT_ID is not set to a 12 digit AWS account id" >&2
+            exit 1
+          fi
+          echo "account_id=${AWS_ACCOUNT_ID}" >> "$GITHUB_OUTPUT"
+          echo "role_arn=arn:aws:iam::${AWS_ACCOUNT_ID}:role/${ROLE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Assume the change set role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ steps.target.outputs.role_arn }}
+          aws-region: ${{ inputs.region }}
+          role-session-name: gha-cfn-changeset-${{ github.run_id }}
+
+      - name: Verify the assumed account
+        run: |
+          set -euo pipefail
+          actual=$(aws sts get-caller-identity --query Account --output text)
+          if [ "$actual" != "${AWS_ACCOUNT_ID}" ]; then
+            echo "Assumed role is in account ${actual}, expected ${AWS_ACCOUNT_ID}" >&2
+            exit 1
+          fi
+          echo "Assumed role in account ${actual}"
+
+      - name: Create change set
+        id: create
+        env:
+          STACK_NAME: ${{ inputs.stack_name }}
+          TEMPLATE_PATH: ${{ inputs.template_path }}
+          CHANGE_SET_NAME: ${{ inputs.change_set_name }}
+          CAPABILITIES: ${{ inputs.capabilities }}
+          PARAMETERS: ${{ inputs.parameters }}
+          TEMPLATE_BUCKET: ${{ inputs.template_bucket }}
+        run: |
+          set -euo pipefail
+          cs_name="${CHANGE_SET_NAME:-cfn-changeset-${GITHUB_RUN_ID}}"
+          echo "change_set_name=$cs_name" >> "$GITHUB_OUTPUT"
+
+          args=(--stack-name "$STACK_NAME" --change-set-name "$cs_name" --change-set-type UPDATE)
+          for cap in ${CAPABILITIES//,/ }; do
+            if [ -n "$cap" ]; then args+=(--capabilities "$cap"); fi
+          done
+
+          size=$(wc -c < "$TEMPLATE_PATH" | tr -d ' ')
+          if [ -n "$TEMPLATE_BUCKET" ] || [ "$size" -gt 51200 ]; then
+            if [ -z "$TEMPLATE_BUCKET" ]; then
+              echo "Template is ${size} bytes, over the 51200 byte inline limit; pass template_bucket." >&2
+              exit 1
+            fi
+            key="cfn-changesets/${cs_name}.yml"
+            aws s3 cp "$TEMPLATE_PATH" "s3://${TEMPLATE_BUCKET}/${key}"
+            args+=(--template-url "https://${TEMPLATE_BUCKET}.s3.${AWS_REGION}.amazonaws.com/${key}")
+          else
+            args+=(--template-body "file://${TEMPLATE_PATH}")
+          fi
+
+          if [ -n "$PARAMETERS" ]; then
+            pargs=()
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              pargs+=("ParameterKey=${line%%=*},ParameterValue=${line#*=}")
+            done <<< "$PARAMETERS"
+            args+=(--parameters "${pargs[@]}")
+          fi
+
+          aws cloudformation create-change-set "${args[@]}"
+
+          # A FAILED change set (for example "no changes") is reported in the next
+          # step, not hidden here.
+          aws cloudformation wait change-set-create-complete \
+            --stack-name "$STACK_NAME" --change-set-name "$cs_name" || true
+
+      - name: Show change set for review
+        env:
+          STACK_NAME: ${{ inputs.stack_name }}
+          CHANGE_SET_NAME: ${{ steps.create.outputs.change_set_name }}
+          REGION: ${{ inputs.region }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Change set ready for review (not executed)"
+            echo ""
+            aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+              --change-set-name "$CHANGE_SET_NAME" \
+              --query '{Status:Status,StatusReason:StatusReason,ChangeSetId:ChangeSetId}' --output table
+            echo ""
+            aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+              --change-set-name "$CHANGE_SET_NAME" \
+              --query 'Changes[].{Action:ResourceChange.Action,LogicalId:ResourceChange.LogicalResourceId,Type:ResourceChange.ResourceType,Replacement:ResourceChange.Replacement}' --output table
+            echo ""
+            echo "Console: https://${REGION}.console.aws.amazon.com/cloudformation/home?region=${REGION}#/stacks/changesets/changes?stackName=${STACK_NAME}&changeSetName=${CHANGE_SET_NAME}"
+            echo ""
+            echo "This workflow has stopped. Gabe reviews the change set and executes it in the AWS console."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
